@@ -94,7 +94,15 @@ from astrbot.api.event import filter
 from astrbot.core.star.star_tools import StarTools
 
 # 导入消息组件类型
-from astrbot.core.message.components import Plain, At, AtAll
+from astrbot.core.message.components import (
+    Plain,
+    At,
+    AtAll,
+    File as _GcpFile,
+    Image as _GcpImage,
+    Record as _GcpRecord,
+    Video as _GcpVideo,
+)
 from astrbot.core.message.message_event_result import MessageChain
 
 # 🆕 逐插件上下文追踪（最小化 monkey-patch）
@@ -274,6 +282,12 @@ from .utils.image_description_cache import (
     ImageDescriptionCache,
 )  # 🆕 v1.2.0: 图片描述缓存
 from .utils._session_guard import emit_plugin_metadata as _emit_fingerprint
+from .utils.forward_media import (
+    ForwardMediaPolicy,
+    ForwardMediaProcessor,
+    allows_image_caption,
+)
+from .utils.recent_image_window import RecentImageWindow
 from .utils.content_filter import ContentFilterManager  # 🆕 v1.2.0: AI回复内容过滤器
 from .private_chat import PrivateChatMain  # 🆕 私信功能主处理模块
 
@@ -1214,6 +1228,17 @@ class ChatPlus(Star):
         self.enable_forward_message_parsing = config.get(
             "enable_forward_message_parsing", False
         )
+        self.enable_forward_image_processing = config.get(
+            "enable_forward_image_processing", False
+        )
+        try:
+            self.forward_media_timeout = min(
+                180, max(10, int(config.get("forward_media_timeout", 90)))
+            )
+        except (ValueError, TypeError):
+            self.forward_media_timeout = 90
+        self.forward_media_processor = ForwardMediaProcessor()
+        self.recent_image_window = RecentImageWindow()
 
         # 嵌套转发最大解析深度（0=不展开嵌套转发，仅保留占位式降级；硬上限10层）
         FORWARD_NESTING_HARD_LIMIT = 10
@@ -2623,6 +2648,9 @@ class ChatPlus(Star):
             debug_mode=self.debug_mode,
             include_timestamp=self.include_timestamp,
             include_sender_info=self.include_sender_info,
+            preserve_image_placeholder=bool(
+                self.enable_image_processing and not self.image_to_text_provider_id
+            ),
         )
         # 🔧 为了兼容性，保留对原字典的引用（指向缓存管理器的内部字典）
         # 这样旧代码仍然可以访问 self.pending_messages_cache[chat_id]
@@ -2635,6 +2663,9 @@ class ChatPlus(Star):
 
         # 🔧 并发控制锁，保护 processing_sessions 的检查-标记流程，避免竞态条件
         self.concurrent_lock = asyncio.Lock()
+
+        # 按群维护并发等待的严格 FIFO 队列，防止后发消息借 sleep 抖动插队饿死先发消息
+        self._concurrent_wait_queues = {}
 
         # 🆕 群聊消息到达顺序计数器（仅用于 Smart 顺序排序，不参与平台重复推送去重）
         self._arrival_seq_counter = 0
@@ -3524,6 +3555,7 @@ class ChatPlus(Star):
 
         停止主动对话功能的后台任务并保存状态
         """
+        await self.forward_media_processor.close()
         idle_flush_tasks = list(self._idle_flush_tasks.keys())
         for chat_id in idle_flush_tasks:
             await self._cancel_idle_flush_task(chat_id)
@@ -4238,13 +4270,26 @@ class ChatPlus(Star):
             # 指令消息已提前丢弃，避免不必要的 API 调用
             if self.enable_forward_message_parsing:
                 try:
-                    _forward_parsed = await ForwardMessageParser.try_parse_and_replace(
-                        event,
-                        include_sender_info=self.include_sender_info,
-                        include_timestamp=self.include_timestamp,
-                        max_nesting_depth=self.forward_max_nesting_depth,
-                        debug_mode=self.debug_mode,
+                    _entry_is_at = MessageProcessor.is_at_message(event)
+                    _entry_has_kw, _ = KeywordChecker.check_trigger_keywords_with_match(
+                        event, self.trigger_keywords
                     )
+                    _forward_parsed = await self._prepare_forward_media(
+                        event,
+                        fetch_uncached_quotes=bool(
+                            self.image_to_text_provider_id
+                            or _entry_is_at
+                            or _entry_has_kw
+                        ),
+                    )
+                    if not _forward_parsed:
+                        _forward_parsed = await ForwardMessageParser.try_parse_and_replace(
+                            event,
+                            include_sender_info=self.include_sender_info,
+                            include_timestamp=self.include_timestamp,
+                            max_nesting_depth=self.forward_max_nesting_depth,
+                            debug_mode=self.debug_mode,
+                        )
                     if _forward_parsed and self.debug_mode:
                         logger.info("[转发消息] 群聊：已成功解析转发消息并替换为纯文本")
                 except Exception as e:
@@ -4309,6 +4354,58 @@ class ChatPlus(Star):
                 self._message_cache_snapshots.pop(_cleanup_message_id, None)
                 self._duplicate_blocked_messages.pop(_cleanup_message_id, None)
                 self._smart_batch_snapshots.pop(_cleanup_message_id, None)
+
+    async def _prepare_forward_media(
+        self, event: AstrMessageEvent, fetch_uncached_quotes: bool = True
+    ) -> bool:
+        """准备群聊合并转发及被引用合并转发媒体（支持辅助模型转文字与主模型原生多模态按需直传）。"""
+        if hasattr(event, "is_private_chat") and event.is_private_chat():
+            return False
+        if not (
+            self.enable_forward_image_processing
+            and self._is_enabled(event)
+            and self.enable_image_processing
+        ):
+            return False
+        if self._should_ignore_at_all(event) or self._should_ignore_at_others(event):
+            return False
+        is_at = MessageProcessor.is_at_message(event)
+        has_keyword, _ = KeywordChecker.check_trigger_keywords_with_match(
+            event, self.trigger_keywords
+        )
+        if not allows_image_caption(self.image_to_text_scope, is_at, has_keyword):
+            return False
+        policy = ForwardMediaPolicy(
+            provider_id=self.image_to_text_provider_id or "",
+            prompt=self.image_to_text_prompt,
+            max_images=self.max_images_per_message,
+            timeout=self.forward_media_timeout,
+            include_sender=self.include_sender_info,
+            include_timestamp=self.include_timestamp,
+            max_depth=self.forward_max_nesting_depth,
+        )
+
+        describe_fn = None
+        if policy.provider_id:
+            async def describe(image):
+                return await ImageHandler.describe_image(
+                    image,
+                    self.context,
+                    policy.provider_id,
+                    policy.prompt,
+                    self.image_to_text_timeout,
+                    self.image_description_cache,
+                    getattr(event, "session_id", ""),
+                )
+
+            describe_fn = describe
+
+        return await self.forward_media_processor.prepare(
+            event,
+            policy,
+            describe_fn,
+            fetch_uncached_quotes=fetch_uncached_quotes,
+        )
 
     async def restart_core(self):
         """
@@ -5543,6 +5640,26 @@ class ChatPlus(Star):
             and not skip_probability_for_welcome
             and not skip_probability_for_at_all
         ):
+            # 纯群文件消息（无文本/无图片/无语音/无视频气泡，仅含 File 组件）且未 @Bot 时，
+            # 跳过随机读空气判断，避免用户发完群文件准备后续引用时被 Bot 随机抽中并触发内核下载阻塞。
+            try:
+                _msg_segs = event.get_messages() or []
+                _plain_text = (event.get_message_str() or "").strip()
+                _has_file_seg = any(isinstance(seg, _GcpFile) for seg in _msg_segs)
+                _has_other_rich = any(
+                    isinstance(seg, (_GcpImage, _GcpRecord, _GcpVideo))
+                    for seg in _msg_segs
+                )
+                if _has_file_seg and not _plain_text and not _has_other_rich:
+                    logger.info(
+                        "【步骤5】纯群文件消息未@Bot，跳过随机读空气判断，消息已缓存（避免上下文断裂）"
+                    )
+                    if self.debug_mode:
+                        logger.info("=" * 60)
+                    return False
+            except Exception:
+                pass
+
             # 概率判断
             if self.debug_mode:
                 logger.info("【步骤5】开始读空气概率判断")
@@ -6699,6 +6816,13 @@ class ChatPlus(Star):
             - history_messages: 历史消息列表
             - cached_message: 待缓存的消息数据（由调用方决定是否缓存）
         """
+        # 已确定进入消息内容处理阶段：若存在尚未展开的被引用合并转发，按需完成展开与图片收集
+        if self.enable_forward_message_parsing and self.enable_forward_image_processing:
+            try:
+                await self._prepare_forward_media(event, fetch_uncached_quotes=True)
+            except Exception as _fwd_quote_err:
+                logger.warning(f"[转发消息] 按需补齐引用转发解析时出错（已跳过）: {_fwd_quote_err}")
+
         # 提取纯净原始消息
         if self.debug_mode:
             logger.info("【步骤6】提取纯净原始消息")
@@ -9083,8 +9207,15 @@ class ChatPlus(Star):
             # 让出控制权，让平台 LTM 有机会开始处理图片
             await asyncio.sleep(0)
 
+            _direct_multimodal = bool(
+                self.enable_image_processing and not self.image_to_text_provider_id
+            )
             has_image = PlatformLTMHelper.has_image_in_message(event)
-            if has_image and self.probability_filter_cache_delay > 0:
+            if (
+                has_image
+                and not _direct_multimodal
+                and self.probability_filter_cache_delay > 0
+            ):
                 await asyncio.sleep(self.probability_filter_cache_delay / 1000.0)
 
             is_pure_image = PlatformLTMHelper.is_pure_image_message(event)
@@ -9093,46 +9224,56 @@ class ChatPlus(Star):
             success = False
 
             if has_image:
-                # 尝试从平台获取图片描述
-                (
-                    success,
-                    platform_processed_text,
-                ) = await PlatformLTMHelper.extract_image_caption_from_platform(
-                    self.context,
-                    event,
-                    original_message_text,
-                    max_wait=self.platform_image_caption_max_wait,
-                    retry_interval=self.platform_image_caption_retry_interval,
-                    fast_check_count=self.platform_image_caption_fast_check_count,
-                )
-                if success and platform_processed_text:
-                    processed_text = platform_processed_text
-                    # 🆕 将平台自动理解的图片描述保存到图片缓存（省钱!）
-                    await self._save_platform_descriptions_to_cache(
-                        event, platform_processed_text
+                if _direct_multimodal:
+                    # 原生多模态按需直传模式：零等待、保留 [图片] 时间线锚点，原图由近期图片窗口按需提供
+                    processed_text = (
+                        original_message_text.strip()
+                        if (original_message_text and original_message_text.strip())
+                        else "[图片]"
                     )
+                    should_cache = True
+                    success = True
                 else:
-                    # 🆕 v1.2.0 省钱回退：平台失败，尝试从图片缓存查找已有描述
-                    cache_fallback_text = await self._try_cache_fallback_for_images(
-                        event
+                    # 尝试从平台获取图片描述
+                    (
+                        success,
+                        platform_processed_text,
+                    ) = await PlatformLTMHelper.extract_image_caption_from_platform(
+                        self.context,
+                        event,
+                        original_message_text,
+                        max_wait=self.platform_image_caption_max_wait,
+                        retry_interval=self.platform_image_caption_retry_interval,
+                        fast_check_count=self.platform_image_caption_fast_check_count,
                     )
-                    if cache_fallback_text:
-                        processed_text = cache_fallback_text
-                        success = (
-                            True  # 标记图片信息已保留（影响后续 image_retained 判断）
+                    if success and platform_processed_text:
+                        processed_text = platform_processed_text
+                        # 🆕 将平台自动理解的图片描述保存到图片缓存（省钱!）
+                        await self._save_platform_descriptions_to_cache(
+                            event, platform_processed_text
                         )
-                        logger.info(
-                            f"💰 [省钱回退-等待窗口] 从缓存恢复图片描述: {cache_fallback_text[:80]}..."
-                        )
-                    elif is_pure_image:
-                        should_cache = False  # 纯图片且无描述，丢弃
                     else:
-                        # 图文混合：过滤图片，保留文字
-                        should_cache, processed_text = (
-                            MessageCleaner.process_cached_message_images(
-                                original_message_text
-                            )
+                        # 🆕 v1.2.0 省钱回退：平台失败，尝试从图片缓存查找已有描述
+                        cache_fallback_text = await self._try_cache_fallback_for_images(
+                            event
                         )
+                        if cache_fallback_text:
+                            processed_text = cache_fallback_text
+                            success = (
+                                True  # 标记图片信息已保留（影响后续 image_retained 判断）
+                            )
+                            logger.info(
+                                f"💰 [省钱回退-等待窗口] 从缓存恢复图片描述: {cache_fallback_text[:80]}..."
+                            )
+                        elif is_pure_image:
+                            should_cache = False  # 纯图片且无描述，丢弃
+                        else:
+                            # 图文混合：过滤图片，保留文字
+                            should_cache, processed_text = (
+                                MessageCleaner.process_cached_message_images(
+                                    original_message_text
+                                )
+                            )
             else:
                 processed_text = original_message_text
                 should_cache = bool(processed_text and processed_text.strip())
@@ -9463,9 +9604,24 @@ class ChatPlus(Star):
             )
 
         # 步骤2: 检查消息触发器（决定是否跳过概率判断）
-        current_group_seq = self._next_group_message_seq(
-            ProbabilityManager.get_chat_key(platform_name, is_private, chat_id)
+        _group_chat_key = ProbabilityManager.get_chat_key(
+            platform_name, is_private, chat_id
         )
+        current_group_seq = self._next_group_message_seq(_group_chat_key)
+        if (
+            not is_private
+            and self.enable_image_processing
+            and not self.image_to_text_provider_id
+        ):
+            try:
+                self.recent_image_window.record_from_event(
+                    event,
+                    _group_chat_key,
+                    current_group_seq,
+                    max_images_per_record=self.max_images_per_message,
+                )
+            except Exception as _rec_img_err:
+                logger.warning(f"[近期图片窗口] 记录群消息图片索引失败: {_rec_img_err}")
         # 🆕 v1.2.0: 新增返回匹配到的触发关键词
         (
             is_at_message,
@@ -9634,16 +9790,18 @@ class ChatPlus(Star):
                 # 这是关键！asyncio.sleep(0) 会让出事件循环控制权，让其他协程（如平台 LTM）有机会执行
                 await asyncio.sleep(0)
 
-                # 检测图片，如果有图片则额外延迟，等待平台 LTM 处理
+                # 检测图片
+                _direct_multimodal_pf = bool(
+                    self.enable_image_processing and not self.image_to_text_provider_id
+                )
                 has_image = PlatformLTMHelper.has_image_in_message(event)
-                if has_image:
-                    # 🔧 对于图片消息，使用配置的延迟时间
+                if has_image and not _direct_multimodal_pf:
+                    # 🔧 对于非多模态直传模式下的图片消息，等待平台 LTM 处理
                     if self.probability_filter_cache_delay > 0:
                         await asyncio.sleep(
                             self.probability_filter_cache_delay / 1000.0
                         )
 
-                # 🆕 v1.2.0: 检查消息是否包含图片，如果包含则尝试从平台获取图片描述
                 is_pure_image = PlatformLTMHelper.is_pure_image_message(event)
 
                 processed_text = None
@@ -9651,58 +9809,61 @@ class ChatPlus(Star):
                 success = False  # 🔧 初始化 success 变量，用于后续日志判断
 
                 if has_image:
-                    # 消息包含图片，尝试从平台 LTM 获取图片描述
-                    # 🔧 v1.2.0: 使用异步版本，支持智能等待平台处理完成，传递用户配置参数
-                    (
-                        success,
-                        platform_processed_text,
-                    ) = await PlatformLTMHelper.extract_image_caption_from_platform(
-                        self.context,
-                        event,
-                        original_message_text,
-                        max_wait=self.platform_image_caption_max_wait,
-                        retry_interval=self.platform_image_caption_retry_interval,
-                        fast_check_count=self.platform_image_caption_fast_check_count,
-                    )
-
-                    if success and platform_processed_text:
-                        # 成功获取平台的图片描述
-                        processed_text = platform_processed_text
-                        logger.info(
-                            f"🖼️ [概率过滤-平台图片描述] 成功提取图片描述，将缓存带描述的消息: {processed_text[:80]}..."
+                    if _direct_multimodal_pf:
+                        # 原生多模态按需直传模式：不依赖平台预转写，直接保留 [图片] 时间线锚点
+                        processed_text = (
+                            original_message_text.strip()
+                            if (original_message_text and original_message_text.strip())
+                            else "[图片]"
                         )
-                        # 🆕 将平台自动理解的图片描述保存到图片缓存（省钱!）
-                        await self._save_platform_descriptions_to_cache(
-                            event, platform_processed_text
-                        )
+                        should_cache = True
+                        success = True
                     else:
-                        # 平台未处理或获取失败
-                        # 🆕 v1.2.0 省钱回退：尝试从图片缓存查找已有描述
-                        cache_fallback_text = await self._try_cache_fallback_for_images(
-                            event
+                        # 消息包含图片，尝试从平台 LTM 获取图片描述
+                        (
+                            success,
+                            platform_processed_text,
+                        ) = await PlatformLTMHelper.extract_image_caption_from_platform(
+                            self.context,
+                            event,
+                            original_message_text,
+                            max_wait=self.platform_image_caption_max_wait,
+                            retry_interval=self.platform_image_caption_retry_interval,
+                            fast_check_count=self.platform_image_caption_fast_check_count,
                         )
-                        if cache_fallback_text:
-                            processed_text = cache_fallback_text
-                            success = True  # 标记图片信息已保留
+
+                        if success and platform_processed_text:
+                            processed_text = platform_processed_text
                             logger.info(
-                                f"💰 [省钱回退-概率过滤] 从缓存恢复图片描述: {cache_fallback_text[:80]}..."
+                                f"🖼️ [概率过滤-平台图片描述] 成功提取图片描述，将缓存带描述的消息: {processed_text[:80]}..."
                             )
-                        elif is_pure_image:
-                            # 纯图片消息且平台未处理，丢弃
-                            should_cache = False
-                            if self.debug_mode:
-                                logger.info("  纯图片消息且平台未处理图片描述，不缓存")
+                            await self._save_platform_descriptions_to_cache(
+                                event, platform_processed_text
+                            )
                         else:
-                            # 图文混合消息，过滤图片只保留文字
-                            should_cache, processed_text = (
-                                MessageCleaner.process_cached_message_images(
-                                    original_message_text
-                                )
+                            cache_fallback_text = await self._try_cache_fallback_for_images(
+                                event
                             )
-                            if self.debug_mode:
+                            if cache_fallback_text:
+                                processed_text = cache_fallback_text
+                                success = True
                                 logger.info(
-                                    f"  图文混合消息，过滤图片后: {processed_text[:80] if processed_text else '(空)'}"
+                                    f"💰 [省钱回退-概率过滤] 从缓存恢复图片描述: {cache_fallback_text[:80]}..."
                                 )
+                            elif is_pure_image:
+                                should_cache = False
+                                if self.debug_mode:
+                                    logger.info("  纯图片消息且平台未处理图片描述，不缓存")
+                            else:
+                                should_cache, processed_text = (
+                                    MessageCleaner.process_cached_message_images(
+                                        original_message_text
+                                    )
+                                )
+                                if self.debug_mode:
+                                    logger.info(
+                                        f"  图文混合消息，过滤图片后: {processed_text[:80] if processed_text else '(空)'}"
+                                    )
                 else:
                     # 不包含图片，直接使用原始文本
                     processed_text = original_message_text
@@ -10051,6 +10212,13 @@ class ChatPlus(Star):
                             _sm_cache_entry = dict(_sm.get("cached_data") or {})
                             if not _sm_cache_entry:
                                 continue
+                            if (
+                                self.enable_image_processing
+                                and not self.image_to_text_provider_id
+                            ):
+                                for _sm_img in _sm_cache_entry.get("image_urls") or []:
+                                    if _sm_img and _sm_img not in merged_image_urls:
+                                        merged_image_urls.append(_sm_img)
                             _sm_cache_entry["window_buffered"] = True
                             _sm_cache_entry["smart_merged"] = True
                             _sm_cache_entry["smart_batch_dynamic_hint"] = True
@@ -10077,6 +10245,60 @@ class ChatPlus(Star):
                     )
         except Exception as e:
             logger.warning(f"[并发保护] 保存缓存副本失败: {e}")
+
+        # 近期上下文图片按需回捞：仅当当前消息与引用均未带图时，按严格同人追问/跨人视觉指代规则挂载近期原图
+        if (
+            not is_private
+            and self.enable_image_processing
+            and not self.image_to_text_provider_id
+            and not merged_image_urls
+        ):
+            try:
+                _is_empty_at_followup = MessageCleaner.is_empty_at_message(
+                    original_message_text,
+                    is_at_message,
+                    mention_info=mention_info,
+                    mode="only_ai",
+                )
+                _selected_img_records = self.recent_image_window.select_for_followup(
+                    chat_key=_group_chat_key,
+                    sender_id=str(event.get_sender_id()),
+                    current_seq=current_group_seq,
+                    message_text=original_message_text or message_text or "",
+                    is_explicit_trigger=bool(is_at_message or has_trigger_keyword),
+                    is_empty_at=_is_empty_at_followup,
+                    max_seconds=float(self._SINGLE_AT_MESSAGE_REPLY_LINK_MAX_SECONDS),
+                    max_messages=int(self._SINGLE_AT_MESSAGE_REPLY_LINK_MAX_MESSAGES),
+                )
+                if _selected_img_records:
+                    (
+                        _recent_urls,
+                        _recent_img_hint,
+                    ) = await self.recent_image_window.resolve_selected_images(
+                        _selected_img_records,
+                        max_images=min(3, self.max_images_per_message),
+                    )
+                    if _recent_urls:
+                        merged_image_urls = _recent_urls
+                        current_message_for_ai = (
+                            f"{current_message_for_ai}{_recent_img_hint}"
+                        )
+                        formatted_context = await ContextManager.format_context_for_ai(
+                            history_messages,
+                            current_message_for_ai,
+                            event.get_self_id(),
+                            include_timestamp=self.include_timestamp,
+                            include_sender_info=self.include_sender_info,
+                            window_buffered_messages=self.cache_manager.get_window_buffered_messages(
+                                chat_id
+                            ),
+                            poke_notice=poke_notice_text,
+                        )
+                        logger.info(
+                            f"🖼️ [近期图片回捞] 按需挂载上下文近期原图 {len(_recent_urls)} 张"
+                        )
+            except Exception as _recent_err:
+                logger.warning(f"[近期图片回捞] 按需挂载近期图片失败（已降级忽略）: {_recent_err}")
 
         # 步骤7: AI决策判断（第二道核心过滤）
         # 🆕 新成员入群消息 skip_all 模式：跳过AI决策，强制处理
@@ -10265,125 +10487,167 @@ class ChatPlus(Star):
         # 🔧 processing_id 作为插件内部处理实例ID，与平台重复推送去重ID解耦
         message_id = processing_id
 
-        # 🔧 并发保护：使用锁保护检查-标记流程，避免竞态条件
-        # 如果有其他消息在处理，循环等待直到前一个消息完成或达到最大等待次数
+        # 🔧 并发保护：使用锁 + 按群严格 FIFO 排队保护检查-标记流程，保留原有 60s 上限并防止后发插队饿死先发
         max_wait_loops = self.concurrent_wait_max_loops  # 最大等待循环次数
         wait_interval = self.concurrent_wait_interval  # 每次循环等待秒数
+        wait_queues = getattr(self, "_concurrent_wait_queues", None)
+        if wait_queues is None:
+            wait_queues = {}
+            self._concurrent_wait_queues = wait_queues
 
-        for loop_count in range(max_wait_loops):
-            if self.concurrent_mode == "smart":
-                consumed = await SmartConcurrentManager.is_consumed(message_id)
-                if consumed:
-                    anchor_processing_id = await SmartConcurrentManager.get_consumer(
-                        message_id
-                    )
-                    logger.info(
-                        f"🔀 [Smart并发] 消息 {message_id[:20]}... 已被更早批次吸收，跳过独立回复"
-                    )
-                    event.call_llm = True
-                    await SmartConcurrentManager.remove_self(chat_id, message_id)
-                    self._message_cache_snapshots.pop(message_id, None)
-                    # 在丢弃 _smart_batch_snapshots 前，将其中的 followers 转为普通缓存
-                    # （与决策AI判定不回复时的处理逻辑一致，见下方 9414-9425 行）
-                    _smart_batch_followers = self._smart_batch_snapshots.pop(
-                        message_id, None
-                    )
-                    if _smart_batch_followers:
-                        _cached_follower_count = 0
-                        for _sm in _smart_batch_followers:
-                            _fallback = dict(_sm)
-                            _fallback.pop("window_buffered", None)
-                            _fallback.pop("smart_batch_dynamic_hint", None)
+        async with self.concurrent_lock:
+            if message_id in self.processing_sessions:
+                logger.info(
+                    f"🚫 [并发去重] 消息 {message_id[:30]}... 已在处理中，跳过重复处理"
+                )
+                event.call_llm = True
+                return
+            chat_wait_queue = wait_queues.setdefault(chat_id, [])
+            if message_id not in chat_wait_queue:
+                chat_wait_queue.append(message_id)
+
+        try:
+            for loop_count in range(max_wait_loops):
+                if self.concurrent_mode == "smart":
+                    consumed = await SmartConcurrentManager.is_consumed(message_id)
+                    if consumed:
+                        anchor_processing_id = await SmartConcurrentManager.get_consumer(
+                            message_id
+                        )
+                        logger.info(
+                            f"🔀 [Smart并发] 消息 {message_id[:20]}... 已被更早批次吸收，跳过独立回复"
+                        )
+                        event.call_llm = True
+                        await SmartConcurrentManager.remove_self(chat_id, message_id)
+                        self._message_cache_snapshots.pop(message_id, None)
+                        # 在丢弃 _smart_batch_snapshots 前，将其中的 followers 转为普通缓存
+                        # （与决策AI判定不回复时的处理逻辑一致，见下方 9414-9425 行）
+                        _smart_batch_followers = self._smart_batch_snapshots.pop(
+                            message_id, None
+                        )
+                        if _smart_batch_followers:
+                            _cached_follower_count = 0
+                            for _sm in _smart_batch_followers:
+                                _fallback = dict(_sm)
+                                _fallback.pop("window_buffered", None)
+                                _fallback.pop("smart_batch_dynamic_hint", None)
+                                self.cache_manager.add_to_cache(
+                                    chat_id,
+                                    _fallback,
+                                    source="Smart并发-决策后被吸收-followers",
+                                )
+                                _cached_follower_count += 1
+                            logger.info(
+                                f"📦 [Smart并发] 已将 {_cached_follower_count} 条被吸收的 follower 消息回退为普通缓存"
+                            )
+                        # 同时缓存 anchor 自身
+                        if cached_message_data:
                             self.cache_manager.add_to_cache(
                                 chat_id,
-                                _fallback,
-                                source="Smart并发-决策后被吸收-followers",
+                                dict(cached_message_data),
+                                source="Smart并发-决策后被吸收-anchor",
                             )
-                            _cached_follower_count += 1
-                        logger.info(
-                            f"📦 [Smart并发] 已将 {_cached_follower_count} 条被吸收的 follower 消息回退为普通缓存"
-                        )
-                    # 同时缓存 anchor 自身
-                    if cached_message_data:
-                        self.cache_manager.add_to_cache(
-                            chat_id,
-                            dict(cached_message_data),
-                            source="Smart并发-决策后被吸收-anchor",
-                        )
-                        logger.info(
-                            f"📦 [Smart并发] 已缓存被吸收的 anchor 消息，等待后续转正: "
-                            f"{str(cached_message_data.get('content', ''))[:80]}..."
-                        )
-                    return
+                            logger.info(
+                                f"📦 [Smart并发] 已缓存被吸收的 anchor 消息，等待后续转正: "
+                                f"{str(cached_message_data.get('content', ''))[:80]}..."
+                            )
+                        return
 
-                if await SmartConcurrentManager.has_earlier_pending(
-                    chat_id, message_id
-                ):
-                    if loop_count == 0 and self.debug_mode:
-                        logger.info(
-                            "🔀 [Smart并发] 检测到更早到达的消息尚未完成，等待其先成为 anchor"
-                        )
-                    await asyncio.sleep(wait_interval)
-                    continue
+                    if await SmartConcurrentManager.has_earlier_pending(
+                        chat_id, message_id
+                    ):
+                        if loop_count == 0 and self.debug_mode:
+                            logger.info(
+                                "🔀 [Smart并发] 检测到更早到达的消息尚未完成，等待其先成为 anchor"
+                            )
+                        await asyncio.sleep(wait_interval)
+                        continue
 
-            # 🔒 获取锁进行原子性检查和标记
-            async with self.concurrent_lock:
-                # 🔧 修复：检查相同processing_id是否已在处理中（防止同一个event重复进入）
-                if message_id in self.processing_sessions:
-                    logger.info(
-                        f"🚫 [并发去重] 消息 {message_id[:30]}... 已在处理中，跳过重复处理"
+                # 🔒 获取锁进行原子性检查与按 FIFO 队头放行
+                async with self.concurrent_lock:
+                    # 🔧 修复：检查相同processing_id是否已在处理中（防止同一个event重复进入）
+                    if message_id in self.processing_sessions:
+                        logger.info(
+                            f"🚫 [并发去重] 消息 {message_id[:30]}... 已在处理中，跳过重复处理"
+                        )
+                        # 🔧 阻止框架的默认LLM调用（仅阻止默认链路，不影响其他插件）
+                        event.call_llm = True
+                        return
+
+                    existing_processing = [
+                        msg_id
+                        for msg_id, cid in self.processing_sessions.items()
+                        if cid == chat_id and msg_id != message_id
+                    ]
+                    chat_wait_queue = wait_queues.get(chat_id, [])
+                    is_queue_head = (
+                        not chat_wait_queue or chat_wait_queue[0] == message_id
                     )
-                    # 🔧 阻止框架的默认LLM调用（仅阻止默认链路，不影响其他插件）
-                    event.call_llm = True
-                    return
+                    queue_pos = (
+                        chat_wait_queue.index(message_id) + 1
+                        if message_id in chat_wait_queue
+                        else 1
+                    )
 
-                existing_processing = [
-                    msg_id
-                    for msg_id, cid in self.processing_sessions.items()
-                    if cid == chat_id and msg_id != message_id
-                ]
+                    if not existing_processing and is_queue_head:
+                        # 严格按 FIFO 队头出队并标记处理中
+                        if message_id in chat_wait_queue:
+                            chat_wait_queue.remove(message_id)
+                        if not chat_wait_queue:
+                            wait_queues.pop(chat_id, None)
+                        self.processing_sessions[message_id] = chat_id
+                        if self.debug_mode:
+                            logger.info(f"  已标记消息 {message_id[:30]}... 为本插件处理中")
+                        break
 
-                if not existing_processing:
-                    # 没有其他消息在处理，立即标记并退出
+                # 🔓 释放锁后再进行等待（避免阻塞其他消息）
+                if loop_count == 0:
+                    logger.warning(
+                        f"⚠️ [并发检测] 会话 {chat_id} 中有 {len(existing_processing)} 条消息正在处理中"
+                        f"（当前 FIFO 排队第 {queue_pos} 位），开始等待（最多 {max_wait_loops} 次，每次 {wait_interval} 秒）..."
+                    )
+                    try:
+                        setattr(self, f"_concurrent_wait_start_{message_id}", True)
+                    except Exception:
+                        pass
+
+                await asyncio.sleep(wait_interval)
+
+                if self.debug_mode:
+                    logger.info(
+                        f"  [并发等待] 第 {loop_count + 1}/{max_wait_loops} 次检测..."
+                    )
+            else:
+                # 循环结束仍有消息在处理，移出等待队列并强制标记继续
+                async with self.concurrent_lock:
+                    chat_wait_queue = wait_queues.get(chat_id)
+                    if chat_wait_queue and message_id in chat_wait_queue:
+                        chat_wait_queue.remove(message_id)
+                    if chat_wait_queue is not None and not chat_wait_queue:
+                        wait_queues.pop(chat_id, None)
+
+                    still_processing = [
+                        msg_id
+                        for msg_id, cid in self.processing_sessions.items()
+                        if cid == chat_id and msg_id != message_id
+                    ]
+                    if still_processing:
+                        logger.warning(
+                            f"⚠️ [并发警告] 等待 {max_wait_loops * wait_interval:.1f} 秒后仍有 "
+                            f"{len(still_processing)} 条消息在处理，强制继续执行（可能产生竞争）"
+                        )
+                    # 即使有竞争也要标记，否则这条消息无法被清理
                     self.processing_sessions[message_id] = chat_id
                     if self.debug_mode:
                         logger.info(f"  已标记消息 {message_id[:30]}... 为本插件处理中")
-                    break
-
-            # 🔓 释放锁后再进行等待（避免阻塞其他消息）
-            if loop_count == 0:
-                logger.warning(
-                    f"⚠️ [并发检测] 会话 {chat_id} 中有 {len(existing_processing)} 条消息正在处理中，"
-                    f"开始等待（最多 {max_wait_loops} 次，每次 {wait_interval} 秒）..."
-                )
-                try:
-                    setattr(self, f"_concurrent_wait_start_{message_id}", True)
-                except Exception:
-                    pass
-
-            await asyncio.sleep(wait_interval)
-
-            if self.debug_mode:
-                logger.info(
-                    f"  [并发等待] 第 {loop_count + 1}/{max_wait_loops} 次检测..."
-                )
-        else:
-            # 循环结束仍有消息在处理，强制标记并继续
+        finally:
+            # 兜底清理等待队列（覆盖提前 return 或任务取消场景，避免队列泄漏卡死后续消息）
             async with self.concurrent_lock:
-                still_processing = [
-                    msg_id
-                    for msg_id, cid in self.processing_sessions.items()
-                    if cid == chat_id and msg_id != message_id
-                ]
-                if still_processing:
-                    logger.warning(
-                        f"⚠️ [并发警告] 等待 {max_wait_loops * wait_interval:.1f} 秒后仍有 "
-                        f"{len(still_processing)} 条消息在处理，强制继续执行（可能产生竞争）"
-                    )
-                # 即使有竞争也要标记，否则这条消息无法被清理
-                self.processing_sessions[message_id] = chat_id
-                if self.debug_mode:
-                    logger.info(f"  已标记消息 {message_id[:30]}... 为本插件处理中")
+                chat_wait_queue = wait_queues.get(chat_id)
+                if chat_wait_queue and message_id in chat_wait_queue:
+                    chat_wait_queue.remove(message_id)
+                if chat_wait_queue is not None and not chat_wait_queue:
+                    wait_queues.pop(chat_id, None)
 
         # 🆕 v1.2.2-hotfix.1: 并发等待后刷新上下文
         # 在并发等待期间，前一条消息的AI回复可能已经保存到官方对话历史中。
@@ -11426,6 +11690,18 @@ class ChatPlus(Star):
                 # 检查是否为本插件处理的消息
                 if message_id not in self.processing_sessions:
                     return  # 不是本插件触发的回复，忽略
+
+                # 若底层协议端实际发送失败，跳过保存历史与记忆更新，防止写入幻影记忆
+                if event.get_extra("_send_failed", False):
+                    logger.warning(
+                        f"[消息发送后] 检测到消息实际发送失败，跳过保存历史与记忆更新 (chat_id={chat_id})"
+                    )
+                    self.processing_sessions.pop(message_id, None)
+                    if hasattr(self, "_agent_done_flags"):
+                        self._agent_done_flags.discard(message_id)
+                    if hasattr(self, "_pending_bot_replies"):
+                        self._pending_bot_replies.pop(message_id, None)
+                    return
 
                 # 注册会话 owner，避免主动对话 / idle_flush 与当前回复链路打架
                 self._chat_flow_owners[chat_id] = {

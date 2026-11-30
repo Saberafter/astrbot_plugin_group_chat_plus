@@ -53,6 +53,7 @@ class MessageCacheManager:
         debug_mode: bool = False,
         include_timestamp: bool = True,
         include_sender_info: bool = True,
+        preserve_image_placeholder: bool = False,
     ):
         """
         初始化缓存管理器
@@ -70,6 +71,7 @@ class MessageCacheManager:
         self.debug_mode = debug_mode
         self.include_timestamp = include_timestamp
         self.include_sender_info = include_sender_info
+        self.preserve_image_placeholder = preserve_image_placeholder
 
     def add_to_cache(
         self,
@@ -120,7 +122,12 @@ class MessageCacheManager:
         _content = message_data.get("content", "") or ""
         if _content:
             _content = _content.replace("[图片（识别失败）]", "")
-            _content = re.sub(r"\[图片\]", "", _content).strip()
+            # 多模态按需直传模式下保留 [图片] 时间线锚点，避免纯图片消息被静默吞掉；
+            # 同时仍清空缓存项中的 image_urls，杜绝无关闲聊旧图在普通回复时无脑混入。
+            if not self.preserve_image_placeholder:
+                _content = re.sub(r"\[图片\]", "", _content).strip()
+            else:
+                _content = _content.strip()
             message_data["content"] = _content
         message_data["image_urls"] = []
 

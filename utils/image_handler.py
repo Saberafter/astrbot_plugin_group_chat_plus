@@ -109,6 +109,23 @@ class ImageHandler:
                 message_chain, max_images_per_message
             )
 
+            # 合并多模态直传模式下从合并转发或引用合并转发中按需收集的图片链接
+            forward_image_urls = (
+                event.get_extra("_gcp_forward_image_urls", [])
+                if hasattr(event, "get_extra")
+                else []
+            ) or []
+            if forward_image_urls and not image_to_text_provider_id:
+                remaining_slots = max(0, max_images_per_message - len(image_components))
+                for fwd_url in forward_image_urls[:remaining_slots]:
+                    if isinstance(fwd_url, str) and fwd_url.startswith(
+                        ("https://", "http://")
+                    ):
+                        image_components.append(Image.fromURL(fwd_url))
+                if image_components:
+                    has_image = True
+                    has_text = True
+
             # 如果没有图片，从消息链提取完整文本（含引用内容），不使用 get_message_outline()
             # 因为 get_message_outline() 通常不包含引用消息（Reply 组件）的内容
             if not has_image:
@@ -704,6 +721,49 @@ class ImageHandler:
         return result
 
     @staticmethod
+    async def describe_image(
+        image: Image,
+        context: Context,
+        provider_id: str,
+        prompt: str,
+        timeout: float = 60,
+        image_description_cache: Optional[ImageDescriptionCache] = None,
+        session_id: str = "",
+    ) -> Optional[str]:
+        """Describe one image using the existing provider/cache, without rendering it.
+
+        The timeout covers both downloading and inference. Errors propagate so
+        callers can distinguish failed images from successfully described ones.
+        """
+
+        async def describe():
+            provider = context.get_provider_by_id(provider_id)
+            if provider is None:
+                raise ValueError("Image caption provider is unavailable")
+            image_path = await image.convert_to_file_path()
+            if not image_path:
+                return None
+            cache = image_description_cache
+            if cache and cache.enabled:
+                cached = cache.lookup(image_path)
+                if cached:
+                    return cached
+            response = await provider.text_chat(
+                prompt=prompt,
+                contexts=[],
+                image_urls=[image_path],
+                func_tool=None,
+                system_prompt="",
+                session_id=session_id,
+            )
+            description = response.completion_text
+            if description and cache and cache.enabled and not cache.lookup(image_path):
+                cache.save(image_path, description)
+            return description
+
+        return await asyncio.wait_for(describe(), timeout=timeout)
+
+    @staticmethod
     async def _convert_images_to_text(
         message_chain: List[BaseMessageComponent],
         context: Context,
@@ -743,53 +803,20 @@ class ImageHandler:
             image_descriptions = {}
             for idx, img_component in enumerate(image_components):
                 try:
-                    # 获取图片URL或路径
-                    image_path = await img_component.convert_to_file_path()
-                    if not image_path:
-                        logger.warning(f"无法获取图片 {idx} 的路径")
-                        continue
-
-                    if DEBUG_MODE:
-                        logger.info(f"正在转换图片 {idx}: {image_path}")
-
-                    # 🆕 v1.2.0: 先检查本地缓存，命中则跳过AI调用
-                    if image_description_cache and image_description_cache.enabled:
-                        cached_desc = image_description_cache.lookup(image_path)
-                        if cached_desc:
-                            image_descriptions[idx] = cached_desc
-                            logger.info(
-                                f"[图片缓存] 图片 {idx} 命中缓存，跳过AI调用 (省钱!)"
-                            )
-                            continue
-
-                    # 调用AI进行图片转文字,添加超时控制
-                    async def call_vision_ai():
-                        response = await provider.text_chat(
-                            prompt=prompt,
-                            contexts=[],
-                            image_urls=[image_path],
-                            func_tool=None,
-                            system_prompt="",
-                            session_id=session_id,
-                        )
-                        return response.completion_text
-
-                    # 使用用户配置的超时时间
-                    description = await asyncio.wait_for(
-                        call_vision_ai(), timeout=timeout
+                    description = await ImageHandler.describe_image(
+                        img_component,
+                        context,
+                        provider_id,
+                        prompt,
+                        timeout,
+                        image_description_cache,
+                        session_id,
                     )
 
                     if description:
                         image_descriptions[idx] = description
                         if DEBUG_MODE:
                             logger.info(f"图片 {idx} 转换成功: {description[:50]}...")
-
-                        # 🆕 v1.2.0: AI转换成功后，保存到本地缓存
-                        # 🔧 防御性编程：保存前再次检查缓存中是否已存在
-                        # 场景：并发处理两条含相同图片的消息，或平台描述已提前写入缓存
-                        if image_description_cache and image_description_cache.enabled:
-                            if not image_description_cache.lookup(image_path):
-                                image_description_cache.save(image_path, description)
 
                 except asyncio.TimeoutError:
                     logger.warning(
